@@ -1669,6 +1669,13 @@ impl TurnState {
         self.saw_activity = true;
         self.stall_deadline = None;
     }
+
+    fn resumed_by_opencode() -> Self {
+        let mut turn = Self::begin(None, false);
+        turn.note_activity();
+        turn.idle_ready = true;
+        turn
+    }
 }
 
 async fn run_session(session: Session) {
@@ -3275,6 +3282,7 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
         "session.status" if is_ours => {
             let status = props.get("status").unwrap_or(&Value::Null);
             match status.get("type").and_then(Value::as_str) {
+                Some("busy") if !turn.active => *turn = TurnState::resumed_by_opencode(),
                 Some("busy") => turn.idle_ready = true,
                 Some("retry") => {
                     turn.idle_ready = true;

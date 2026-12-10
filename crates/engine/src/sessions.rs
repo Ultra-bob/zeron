@@ -4680,6 +4680,19 @@ fn cli_replaced_recently(harness: &dyn Harness) -> bool {
         .is_some_and(|age| age < CLI_REPLACED_WINDOW)
 }
 
+fn quiet_window(
+    quiesce_after: Option<std::time::Duration>,
+    self_quiesce_after: Option<std::time::Duration>,
+    self_continued_turn: bool,
+    authoritative_prompt_end: bool,
+) -> Option<std::time::Duration> {
+    let own = self_quiesce_after.filter(|_| self_continued_turn);
+    match quiesce_after.filter(|_| self_continued_turn || !authoritative_prompt_end) {
+        Some(window) => Some(own.map_or(window, |short| window.min(short))),
+        None => own,
+    }
+}
+
 fn resume_rejected(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     [
@@ -6921,14 +6934,22 @@ async fn drive_run(
                     inner.journal.flush(&chat_id);
                     continue;
                 }
-                _ = tokio::time::sleep_until({
-                    let mut window = quiesce_after.unwrap_or_default();
-                    if self_continued_turn && let Some(short) = self_quiesce_after {
-                        window = window.min(short);
-                    }
-                    last_stream_activity + window
-                }), if quiesce_after.is_some()
-                    && (self_continued_turn || !authoritative_prompt_end)
+                _ = tokio::time::sleep_until(
+                    last_stream_activity
+                        + quiet_window(
+                            quiesce_after,
+                            self_quiesce_after,
+                            self_continued_turn,
+                            authoritative_prompt_end,
+                        )
+                        .unwrap_or_default()
+                ), if quiet_window(
+                        quiesce_after,
+                        self_quiesce_after,
+                        self_continued_turn,
+                        authoritative_prompt_end,
+                    )
+                    .is_some()
                     && idle_since.is_none()
                     && !interrupted
                     && steerable
@@ -6942,7 +6963,14 @@ async fn drive_run(
                 {
                     tracing::warn!(
                         chat = %chat_id,
-                        quiet_ms = quiesce_after.unwrap_or_default().as_millis() as u64,
+                        quiet_ms = quiet_window(
+                            quiesce_after,
+                            self_quiesce_after,
+                            self_continued_turn,
+                            authoritative_prompt_end,
+                        )
+                        .unwrap_or_default()
+                        .as_millis() as u64,
                         "turn quiesced: stream silent after completed output with no \
                          turn-end; parking (suspected missing harness Done)"
                     );

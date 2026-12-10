@@ -503,6 +503,56 @@ async fn completed_turn_keeps_mailbox_alive_for_the_next_queued_request() {
 }
 
 #[tokio::test]
+async fn a_generation_opencode_resumes_on_its_own_still_ends_the_turn() {
+    let mut wire = TurnWire::start_config(
+        false,
+        false,
+        true,
+        None,
+        "1.18.21",
+        json!({ "keepSteering": true }),
+        false,
+    )
+    .await;
+    wire.request("/prompt_async").await;
+    wire.status("busy");
+    wire.status("idle");
+    wire.idle();
+    assert_eq!(wire.done().await.0, DoneStatus::Completed);
+
+    wire.status("busy");
+    wire.bus.send(json!({"type":"message.updated", "properties":{"info":{"id":"woken", "sessionID":"fixture", "role":"assistant"}}})).unwrap();
+    wire.bus.send(json!({"type":"message.part.updated", "properties":{"part":{"id":"verdict", "messageID":"woken", "sessionID":"fixture", "type":"text", "text":"SUBAGENT_DONE"}}})).unwrap();
+    wire.status("idle");
+    wire.idle();
+    let (status, text) = wire.done().await;
+    assert_eq!(status, DoneStatus::Completed);
+    assert_eq!(text, "SUBAGENT_DONE");
+
+    wire.steering
+        .as_ref()
+        .unwrap()
+        .send(crate::SteerMessage {
+            prompt: "after the wake".into(),
+            message_id: Some("third".into()),
+            attachments: Vec::new(),
+            config: None,
+        })
+        .await
+        .unwrap();
+    wire.request("/prompt_async").await;
+    wire.status("busy");
+    wire.status("idle");
+    wire.idle();
+    assert_eq!(wire.done().await.0, DoneStatus::Completed);
+    drop(wire.steering.take());
+    tokio::time::timeout(Duration::from_secs(5), &mut wire.run)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn queued_turn_ignores_previous_turn_duplicate_idle() {
     for status_first in [true, false] {
         let mut wire = TurnWire::start(true).await;
