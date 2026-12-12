@@ -437,6 +437,42 @@ case "$turnline" in
   fi
   ;;
 
+*scenario:ask-async-midturn*)
+  emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
+  emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
+  emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m1","delta":"Let me ask."}}'
+  emit '{"method":"item/completed","params":{"threadId":"th-1","item":{"type":"agentMessage","id":"m1","text":"Let me ask."}}}'
+  emit '{"method":"item/completed","params":{"threadId":"th-1","item":{"type":"agentMessage","id":"call_q1","text":"Which colour?\n- Blue\n- Green","phase":"final_answer","delivery":"async","questions":[{"title":"Which colour?","options":["Blue","Green"]}]}}}'
+  read -r steerline || exit 1
+  if has "$steerline" '"method":"turn/steer"' && has "$steerline" '"expectedTurnId":"t-1"' &&
+    has "$steerline" 'Which colour? — Blue'; then
+    cid=$(printf '%s' "$steerline" | sed 's/.*"clientUserMessageId":"\([^"]*\)".*/\1/')
+    emit "{\"id\":$(rid "$steerline"),\"result\":{\"turnId\":\"t-1\"}}"
+    emit "{\"method\":\"item/started\",\"params\":{\"threadId\":\"th-1\",\"item\":{\"type\":\"userMessage\",\"id\":\"u2\",\"clientId\":\"$cid\"}}}"
+    emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m2","delta":"Blue it is"}}'
+    emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1","status":"completed"}}}'
+  else
+    emit "{\"id\":$(rid "$steerline"),\"error\":{\"code\":-32600,\"message\":\"bad steer\"}}"
+    emit '{"method":"turn/failed","params":{"turn":{"id":"t-1","error":{"message":"expected the answer as a turn/steer"}}}}'
+  fi
+  ;;
+
+*scenario:ask-async-after-turn*)
+  emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
+  emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
+  emit '{"method":"item/completed","params":{"threadId":"th-1","item":{"type":"agentMessage","id":"call_q1","text":"Which colour?\n- Blue\n- Green","delivery":"async","questions":[{"title":"Which colour?","options":["Blue","Green"]}]}}}'
+  emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1","status":"completed"}}}'
+  read -r next || exit 0
+  if has "$next" '"method":"turn/start"' && has "$next" 'Which colour? — Blue'; then
+    emit "{\"id\":$(rid "$next"),\"result\":{\"turn\":{\"id\":\"t-2\"}}}"
+    emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-2"}}}'
+    emit '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m2","delta":"Blue it is"}}'
+    emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-2","status":"completed"}}}'
+  else
+    fail_turn "$(rid "$next")" "expected the answer as a new turn"
+  fi
+  ;;
+
 *scenario:approve*)
   for want in '"approvalPolicy":"untrusted"' '"sandbox":"read-only"' '"approvalsReviewer":"user"'; do
     has "$thread_line" "$want" || { fail_turn "$tid" "supervised thread param missing: $want"; exit 0; }

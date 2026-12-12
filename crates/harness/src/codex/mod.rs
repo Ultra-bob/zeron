@@ -1801,6 +1801,8 @@ async fn run_session(session: Session) {
         .flatten()
         .is_some();
     let mut done_after_interrupt = false;
+    let mut asked: tokio::task::JoinSet<Option<String>> = tokio::task::JoinSet::new();
+    let mut held_done: Option<AgentEvent> = None;
     let mut escalation: Option<tokio::task::JoinHandle<()>> = None;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut torn_down: Vec<crate::process::Tracked> = Vec::new();
@@ -1947,8 +1949,20 @@ async fn run_session(session: Session) {
                             { break 'main; }
                         }
                         if matches!(item_type(item), "agentMessage" | "agent_message") {
-                            if phase == Phase::Completed {
-                                let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                            let questions = if phase == Phase::Completed {
+                                async_questions(item)
+                            } else {
+                                Vec::new()
+                            };
+                            let asks = !questions.is_empty();
+                            if asks {
+                                let answer = (request_input)(questions.clone());
+                                asked.spawn(async move {
+                                    async_answer_prompt(&questions, &answer.await.ok()?)
+                                });
+                            }
+                            if phase == Phase::Completed && (!asks || streamed_text.contains(id)) {
                                 let text = item.get("text").and_then(Value::as_str).unwrap_or("");
                                 if !streamed_text.contains(id)
                                     && !text.is_empty()
@@ -2059,17 +2073,19 @@ async fn run_session(session: Session) {
                         }
                         stopping = false;
                         done_current = true;
-                        if !send(
-                            &event_tx,
-                            AgentEvent::Done {
-                                status,
-                                result: None,
-                                error,
-                                session_id: Some(thread_id.clone()),
-                            },
-                        )
-                        .await
+                        let done = AgentEvent::Done {
+                            status,
+                            result: None,
+                            error,
+                            session_id: Some(thread_id.clone()),
+                        };
+                        if status == DoneStatus::Completed
+                            && !asked.is_empty()
+                            && steering_open
+                            && queued_steers.is_empty()
                         {
+                            held_done = Some(done);
+                        } else if !send(&event_tx, done).await {
                             break 'main;
                         }
                         if interrupted {
@@ -2229,8 +2245,17 @@ async fn run_session(session: Session) {
                 Some(Incoming::Eof) | None => break 'main,
             },
 
-            steer = steering.recv(), if steering_open && !interrupted => match steer {
-                Some(msg) => {
+            next = next_steer(&mut steering, steering_open, &mut asked), if !interrupted => match next {
+                NextSteer::Unanswered => {
+                    if asked.is_empty()
+                        && let Some(done) = held_done.take()
+                        && !send(&event_tx, done).await
+                    {
+                        break 'main;
+                    }
+                }
+                NextSteer::Message(msg) => {
+                    held_done = None;
                     let text = msg.prompt;
                     if !done_current
                         && (!queued_steers.is_empty()
@@ -2280,7 +2305,7 @@ async fn run_session(session: Session) {
                         ).await { break 'main; }
                     }
                 }
-                None => {
+                NextSteer::Closed => {
                     steering_open = false;
                     if done_current && router.active.is_none() && queued_steers.is_empty() {
                         break 'main;
@@ -2290,6 +2315,8 @@ async fn run_session(session: Session) {
 
             _ = turn.stop_requested(), if !interrupted => {
                 queued_steers.clear();
+                asked.abort_all();
+                held_done = None;
                 match router.active.clone() {
                     Some(active) if !done_current => {
                         stopping = true;
@@ -2412,7 +2439,9 @@ async fn run_session(session: Session) {
     }
 
     if !event_tx.is_closed() {
-        if interrupted && !done_after_interrupt {
+        if let Some(done) = held_done.take().filter(|_| !interrupted) {
+            let _ = event_tx.send(Ok(done)).await;
+        } else if interrupted && !done_after_interrupt {
             let _ = event_tx
                 .send(Ok(AgentEvent::Done {
                     status: DoneStatus::Interrupted,
@@ -2749,6 +2778,68 @@ fn handle_server_request(
         let accept = crate::approval::approved(&question, &answers);
         client.respond(&id, reply(&params, accept));
     });
+}
+
+enum NextSteer {
+    Message(crate::SteerMessage),
+    Unanswered,
+    Closed,
+}
+
+async fn next_steer(
+    steering: &mut mpsc::Receiver<crate::SteerMessage>,
+    open: bool,
+    asked: &mut tokio::task::JoinSet<Option<String>>,
+) -> NextSteer {
+    tokio::select! {
+        Some(joined) = asked.join_next() => match joined.ok().flatten() {
+            Some(answer) => NextSteer::Message(crate::SteerMessage::text(answer)),
+            None => NextSteer::Unanswered,
+        },
+        msg = steering.recv(), if open => msg.map_or(NextSteer::Closed, NextSteer::Message),
+        else => std::future::pending().await,
+    }
+}
+
+fn async_questions(item: &Value) -> Vec<UserInputQuestion> {
+    item.get("questions")
+        .and_then(Value::as_array)
+        .map(|a| a.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|q| {
+            let title = q.get("title").and_then(Value::as_str)?.trim();
+            (!title.is_empty()).then(|| UserInputQuestion {
+                id: new_message_id(),
+                header: "Question".into(),
+                question: title.to_owned(),
+                options: q
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|a| a.as_slice())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+                multi_select: false,
+                prefill: None,
+                multiline: false,
+                note: None,
+            })
+        })
+        .collect()
+}
+
+fn async_answer_prompt(questions: &[UserInputQuestion], answers: &[UserInputAnswer]) -> Option<String> {
+    let lines: Vec<String> = questions
+        .iter()
+        .filter_map(|q| {
+            let picked = answers.iter().find(|a| a.question_id == q.id)?.labels.join(", ");
+            (!picked.trim().is_empty()).then(|| format!("{} — {picked}", q.question))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| format!("Answering your earlier question:\n{}", lines.join("\n")))
 }
 
 fn user_input_questions(params: &Value) -> Vec<(String, UserInputQuestion)> {

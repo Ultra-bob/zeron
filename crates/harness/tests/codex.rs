@@ -688,6 +688,160 @@ async fn approvals_round_trip_as_input_requests() {
     );
 }
 
+type Asked = Arc<Mutex<Vec<UserInputQuestion>>>;
+
+fn async_question_controls(
+    label: Option<&'static str>,
+    delay: Duration,
+) -> (
+    RunControls,
+    Asked,
+    Arc<std::sync::atomic::AtomicBool>,
+    mpsc::Sender<SteerMessage>,
+) {
+    let (mut controls, steer, _token) = controls("unused");
+    let asked: Asked = Arc::new(Mutex::new(Vec::new()));
+    let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (seen, sent) = (asked.clone(), answered.clone());
+    controls.request_input = Box::new(move |questions| {
+        seen.lock().unwrap().extend(questions.iter().cloned());
+        let (tx, rx) = oneshot::channel();
+        let answers: Vec<UserInputAnswer> = questions
+            .iter()
+            .map(|q| UserInputAnswer {
+                question_id: q.id.clone(),
+                labels: label.into_iter().map(Into::into).collect(),
+            })
+            .collect();
+        let sent = sent.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            sent.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = tx.send(answers);
+        });
+        rx
+    });
+    (controls, asked, answered, steer)
+}
+
+async fn events_until_done(
+    harness: &CodexHarness,
+    req: RunRequest,
+    controls: RunControls,
+    answered: &std::sync::atomic::AtomicBool,
+) -> Vec<AgentEvent> {
+    let mut stream = harness.run(req, controls).await.expect("run starts");
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            let event = event.expect("stream event");
+            let done = matches!(event, AgentEvent::Done { .. });
+            if done {
+                assert!(
+                    answered.load(std::sync::atomic::Ordering::SeqCst),
+                    "the turn ended while its question was open: {events:?}"
+                );
+            }
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("run finished in time");
+    events
+}
+
+fn assert_asked_once(asked: &Mutex<Vec<UserInputQuestion>>, events: &[AgentEvent]) {
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "{events:?}");
+    assert_eq!(asked[0].question, "Which colour?");
+    assert_eq!(asked[0].options, vec!["Blue".to_string(), "Green".to_string()]);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TextDelta { text } if text.contains("Which colour?"))),
+        "the question is asked, not printed: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_async_question_answered_mid_turn_steers_the_turn() {
+    let (controls, asked, answered, _steer) =
+        async_question_controls(Some("Blue"), Duration::ZERO);
+    let events = events_until_done(
+        &harness(),
+        request("scenario:ask-async-midturn"),
+        controls,
+        &answered,
+    )
+    .await;
+    assert_asked_once(&asked, &events);
+    assert!(
+        events.contains(&AgentEvent::TextDelta { text: "Let me ask.".into() }),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&AgentEvent::TextDelta { text: "Blue it is".into() }),
+        "{events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Done { status: DoneStatus::Completed, .. })
+    ));
+}
+
+#[tokio::test]
+async fn an_async_question_holds_the_turn_open_until_answered() {
+    let (controls, asked, answered, _steer) =
+        async_question_controls(Some("Blue"), Duration::from_millis(300));
+    let events = events_until_done(
+        &harness(),
+        request("scenario:ask-async-after-turn"),
+        controls,
+        &answered,
+    )
+    .await;
+    assert_asked_once(&asked, &events);
+    let steered = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::Steered { .. }))
+        .unwrap_or_else(|| panic!("the answer starts a turn: {events:?}"));
+    let reply = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::TextDelta { text } if text == "Blue it is"))
+        .unwrap_or_else(|| panic!("the agent saw the answer: {events:?}"));
+    assert!(steered < reply, "{events:?}");
+    assert_eq!(
+        events.iter().filter(|e| matches!(e, AgentEvent::Done { .. })).count(),
+        1,
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_async_question_closed_unanswered_lets_the_turn_end() {
+    let (controls, asked, answered, _steer) =
+        async_question_controls(None, Duration::from_millis(300));
+    let events = events_until_done(
+        &harness(),
+        request("scenario:ask-async-after-turn"),
+        controls,
+        &answered,
+    )
+    .await;
+    assert_asked_once(&asked, &events);
+    assert!(
+        !events.iter().any(|e| matches!(e, AgentEvent::Steered { .. })),
+        "{events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Done { status: DoneStatus::Completed, .. })
+    ));
+}
+
 #[tokio::test]
 async fn approval_no_answer_becomes_decline() {
     let (controls, _steer, _token) = controls("No");
