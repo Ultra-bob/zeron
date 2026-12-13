@@ -740,6 +740,9 @@ impl AgentAccounts {
         }
         if let Some(map) = store.as_object() {
             for (store_key, entry) in map {
+                if store_key == OPENCODE_GO_USAGE {
+                    continue;
+                }
                 if let Some(detected) = api_keys::key_detected(harness, store_key, entry) {
                     resolved.push(detected);
                 }

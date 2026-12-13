@@ -90,18 +90,27 @@ pub struct ApiKeyOption {
     pub label: &'static str,
 }
 
+/// A Zeron-only meter. This key must never become an OpenCode model login.
+pub const OPENCODE_GO_USAGE: &str = "opencode-go-usage";
+
 pub fn api_key_options(harness: HarnessId) -> Vec<ApiKeyOption> {
     let key = |provider, label| ApiKeyOption { provider, label };
     match harness {
         HarnessId::ClaudeCode => vec![key("anthropic", "Anthropic")],
-        HarnessId::Pi | HarnessId::Opencode => vec![
-            key("anthropic", "Anthropic"),
-            key("openai", "OpenAI"),
-            key("openrouter", "OpenRouter"),
-            key("google", "Google Gemini"),
-            key("xai", "xAI"),
-            key("deepseek", "DeepSeek"),
-        ],
+        HarnessId::Pi | HarnessId::Opencode => {
+            let mut keys = vec![
+                key("anthropic", "Anthropic"),
+                key("openai", "OpenAI"),
+                key("openrouter", "OpenRouter"),
+                key("google", "Google Gemini"),
+                key("xai", "xAI"),
+                key("deepseek", "DeepSeek"),
+            ];
+            if harness == HarnessId::Opencode {
+                keys.push(key(OPENCODE_GO_USAGE, "OpenCode Go"));
+            }
+            keys
+        }
         HarnessId::Hermes => vec![
             key("anthropic", "Anthropic"),
             key("openai-api", "OpenAI"),
@@ -147,6 +156,7 @@ pub fn account_group_label(harness: HarnessId, provider: &str) -> String {
         "openai" | "openai-api" => "OpenAI",
         "anthropic" => "Anthropic",
         "github-copilot" | "copilot" => "GitHub Copilot",
+        OPENCODE_GO_USAGE => "OpenCode Go",
         "nous" => "Nous Portal",
         "xai" | "xai-oauth" => "xAI",
         "openrouter" => "OpenRouter",

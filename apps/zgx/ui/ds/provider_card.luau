@@ -37,6 +37,9 @@ export type Account = {
 	reset: ResetWord?,
 	session_resets: number?,
 	week_resets: number?,
+	month: number?,
+	month_resets: number?,
+	usage_error: string?,
 	active: boolean?,
 	switchable: boolean?,
 	key: boolean?,
@@ -306,7 +309,11 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 			return locale.s("ds.provider_card.limit_reached_at", { plan = a.plan, at = a.resets_at })
 		end
 		local at: number? = nil
-		if a.week >= 1 and a.week_resets then
+		if a.usage_error then
+			return a.usage_error
+		elseif a.month and a.month >= 1 and a.month_resets then
+			at = a.month_resets
+		elseif a.week >= 1 and a.week_resets then
 			at = a.week_resets
 		elseif a.session >= 1 and a.session_resets then
 			at = a.session_resets
@@ -322,7 +329,11 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 	local function resets(): string?
 		local a = row:get()
 		local parts: { string } = {}
-		for _, w in { { "ds.provider_card.session", a.session_resets }, { "ds.provider_card.week", a.week_resets } } do
+		for _, w in {
+			{ if a.month then "ds.provider_card.rolling" else "ds.provider_card.session", a.session_resets },
+			{ "ds.provider_card.week", a.week_resets },
+			{ "ds.provider_card.month", a.month_resets },
+		} do
 			local words = M.reset_words(w[2] :: number?)
 			if words then
 				table.insert(parts, locale.s("ds.provider_card.window_resets", { window = locale.s(w[1] :: string), words = words }))
@@ -356,7 +367,7 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 			gap = "$space.3",
 			items = "center",
 			ui.show(function(): boolean
-				return row:get().key ~= true
+				return row:get().key ~= true or row:get().month ~= nil
 			end, ui.column {
 				gap = "$zeron.space.hair",
 				tooltip = Tooltip {
@@ -364,8 +375,13 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 						return resets() or locale.s("ds.provider_card.windows")
 					end,
 				},
-				meter("ds.provider_card.session", session),
+				meter(if row:peek().provider == "opencode-go-usage" then "ds.provider_card.rolling" else "ds.provider_card.session", session),
 				meter("ds.provider_card.week", week),
+				ui.show(function(): boolean
+					return row:get().month ~= nil
+				end, meter("ds.provider_card.month", function(): number
+					return row:get().month or 0
+				end)),
 			}),
 			ui.show(function(): boolean
 				return row:get().credit_meter == true
@@ -954,6 +970,9 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 				return busy:get()
 			end,
 			body = function(): string
+				if choice:get() == "opencode-go-usage" then
+					return locale.s("ds.provider_card.go_body")
+				end
 				return locale.s("ds.provider_card.key_body", { agent = c.provider.name, name = named() })
 			end,
 			size = "md",
@@ -999,6 +1018,9 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 						autofocus = true,
 						input_ref = input,
 						hint = function(): string
+							if choice:get() == "opencode-go-usage" then
+								return locale.s("ds.provider_card.go_kept")
+							end
 							return (if c.keys_kept then c.keys_kept() else nil)
 								or locale.s("ds.provider_card.key_kept", { agent = c.provider.name })
 						end,

@@ -3463,3 +3463,63 @@ async fn a_switch_over_a_login_it_cant_identify_is_refused_and_the_login_kept() 
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(live["anthropic"], claude);
 }
+
+const GO_USAGE: &str = r#"{"usage":{
+    "rolling":{"status":"ok","percent":0,"resetsAt":"2026-12-13T05:00:31.000Z"},
+    "weekly":{"status":"ok","percent":7,"resetsAt":"2026-12-14T00:00:00.000Z"},
+    "monthly":{"status":"rate-limited","percent":99,"resetsAt":"2026-12-21T21:53:10.000Z"}
+}}"#;
+
+#[tokio::test]
+async fn opencode_go_usage_is_cached_and_never_changes_the_harness_login() {
+    let server = MockServer::start(|method, path, _| match (method, path) {
+        ("GET", "/inference/go/v1/usage") => (200, GO_USAGE.into()),
+        _ => (404, String::new()),
+    }).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let h = HarnessId::Opencode;
+    write(&config.opencode_auth_file, "{}");
+    let db = rusqlite::Connection::open(config.opencode_auth_file.with_file_name("opencode.db")).unwrap();
+    db.execute_batch("CREATE TABLE credential (id TEXT PRIMARY KEY);").unwrap();
+    let snapshot = accounts.add_api_key(h, OPENCODE_GO_USAGE, OR_KEY, Some("Personal")).await.unwrap();
+    let row = rows(&snapshot, h).pop().unwrap();
+    assert!(!row.active && !row.switchable);
+    assert_eq!(row.plan_label.as_deref(), Some("Go"));
+    assert_eq!(row.usage_windows.len(), 3);
+    for (w, (label, fraction)) in row.usage_windows.iter().zip([("5h", 0.), ("Week", 0.07), ("Month", 1.)]) {
+        assert_eq!(w.label, label);
+        assert_eq!(w.used_fraction, fraction);
+        assert!(w.resets_at.is_some());
+    }
+    assert!(!serde_json::to_string(&snapshot).unwrap().contains(OR_KEY));
+    assert!(!std::fs::read_to_string(config.usage_cache_file()).unwrap().contains(OR_KEY));
+    #[cfg(unix)]
+    assert_eq!(mode(&accounts.slots_dir(h).unwrap().join(format!("{}.json", row.id))), 0o600);
+    let reloaded = accounts.list(true).await.unwrap();
+    assert_eq!(rows(&reloaded, h)[0].usage_windows, row.usage_windows);
+    assert_eq!(server.hits("GET /inference/go/v1/usage"), 1);
+    lock(&accounts.inner.usage).clear();
+    assert_eq!(rows(&accounts.list(true).await.unwrap(), h)[0].usage_windows, row.usage_windows);
+    assert_eq!(server.hits("GET /inference/go/v1/usage"), 2);
+    assert!(accounts.activate(h, &row.id).await.is_err());
+    assert!(rows(&accounts.forget(h, &row.id).await.unwrap(), h).is_empty());
+    assert_eq!(std::fs::read_to_string(config.opencode_auth_file).unwrap(), "{}");
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM credential", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn opencode_go_rejects_invalid_keys_and_incomplete_or_malformed_meters() {
+    for (status, body) in [
+        (401, String::new()), (403, String::new()), (200, "{}".into()),
+        (200, GO_USAGE.replace("05:00:31", "bad")), (200, GO_USAGE.replace(":7,", ":101,")),
+    ] {
+        let server = MockServer::start(move |_, _, _| (status, body.clone())).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (accounts, _) = accounts_with(tmp.path(), mocked(&server.base));
+        let err = accounts.add_api_key(HarnessId::Opencode, OPENCODE_GO_USAGE, OR_KEY, None)
+            .await.unwrap_err();
+        assert!(!err.to_string().contains(OR_KEY));
+        assert!(!every_file(tmp.path()).contains(OR_KEY));
+    }
+}

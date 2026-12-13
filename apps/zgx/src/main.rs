@@ -1787,6 +1787,18 @@ return ui.text { "file_tree_ok" }
     }
 
     #[test]
+    fn opencode_go_usage_in_the_default_title_bar() {
+        let ui = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let report = zgx_script::test_runner::run(&ui, Some("OpenCode Go title bar"), |outcome| {
+            if let Some(failure) = &outcome.failure {
+                eprintln!("{}: {failure}", outcome.name);
+            }
+        }).expect("Luau tests load");
+        assert!(!report.outcomes.is_empty());
+        assert_eq!(report.failed(), 0, "{report:?}");
+    }
+
+    #[test]
     fn luau_perf_regression_tests_pass() {
         let ui = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
         for filter in [

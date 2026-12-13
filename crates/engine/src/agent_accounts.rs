@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use zeron_proto::providers::OPENCODE_GO_USAGE;
 use zeron_proto::{
     AgentAccount, AgentAccountWarning, AgentAccountsSnapshot, AgentAuthKind, AgentLoginMode,
     AgentLoginPoll, AgentLoginStart, AgentLoginStatus, AgentUsageWindow, CodexResetCredit,
@@ -1000,7 +1001,9 @@ impl AgentAccounts {
                     display_name: slot.profile.display_name.clone(),
                     organization: slot.profile.organization.clone(),
                     auth_kind: Some(slot.profile.auth_kind),
-                    switchable: harness != HarnessId::Hermes,
+                    // Usage-only keys never represent an active or switchable model login.
+                    switchable: harness != HarnessId::Hermes
+                        && slot.store_key.as_deref() != Some(OPENCODE_GO_USAGE),
                     saved_at: (harness != HarnessId::Hermes).then_some(slot.saved_at),
                     provider: provider_group(harness, slot.store_key.as_deref()),
                 });
@@ -1103,6 +1106,9 @@ impl AgentAccounts {
                 let key = slot.store_key.as_deref().ok_or_else(|| {
                     EngineError::Other("That saved login names no provider.".into())
                 })?;
+                if key == OPENCODE_GO_USAGE {
+                    return Err(EngineError::Other("This key only checks OpenCode Go usage.".into()));
+                }
                 self.swap_keyed(harness, key, &slot).await?;
             }
             other => {
@@ -6984,6 +6990,7 @@ fn usage_error_message(
         (HarnessId::Cursor, _) => "Cursor",
         (HarnessId::Grok, _) => "xAI",
         (HarnessId::Devin, _) => "Devin",
+        (HarnessId::Opencode, Some(OPENCODE_GO_USAGE)) => "OpenCode Go",
         (_, Some(key)) => stores::upstream_vendor(key),
         _ => "the provider",
     };
@@ -6994,6 +7001,12 @@ fn usage_error_message(
         .unwrap_or_default();
     Some(match error {
         ProbeError::RateLimited { .. } => format!("Rate limited by {provider}{retry}"),
+        ProbeError::Unauthorized { status: 403 } if store_key == Some(OPENCODE_GO_USAGE) => {
+            "This key has no OpenCode Go subscription.".into()
+        }
+        ProbeError::Unauthorized { .. } if store_key == Some(OPENCODE_GO_USAGE) => {
+            "OpenCode rejected the Go API key.".into()
+        }
         ProbeError::Unauthorized { .. } if harness == HarnessId::Devin => {
             "Signed out — sign in again".to_string()
         }

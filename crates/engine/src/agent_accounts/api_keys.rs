@@ -282,6 +282,32 @@ impl AgentAccounts {
         if name.as_deref().is_some_and(|name| name_holds_key(name, key)) {
             return Err(EngineError::Other("That looks like a key — give it a name instead.".into()));
         }
+        if harness == HarnessId::Opencode && provider == OPENCODE_GO_USAGE {
+            // Validate against the usage endpoint before saving. Never change the
+            // harness's auth.json, database or active inference credentials.
+            let usage = self.opencode_go_usage(key).await.map_err(|error| {
+                EngineError::Other(match error {
+                    ProbeError::Unauthorized { status: 403 } => "This key has no OpenCode Go subscription.",
+                    ProbeError::Unauthorized { .. } => "OpenCode rejected the Go API key.",
+                    _ => "Could not check OpenCode Go usage. Try again later.",
+                }.into())
+            })?;
+            let entry = key_entry(harness, key);
+            let mut detected = key_detected(harness, provider, &entry)
+                .ok_or_else(|| EngineError::Other("Could not save the Go usage key.".into()))?;
+            name_key_profile(&mut detected.profile, option.label, Some(key), name.as_deref());
+            detected.profile.plan = Some("Go".into());
+            detected.identity_known = true;
+            let _ops = self.inner.ops.lock().await;
+            self.snapshot_detected(harness, &detected)?;
+            {
+                let mut cache = lock(&self.inner.usage);
+                cache.entry(usage_key(harness, &detected.account_key)).or_default()
+                    .record(Ok(usage), credentials_fingerprint(&entry), now_ms());
+                self.persist_usage(&cache);
+            }
+            return self.list_locked(false).await;
+        }
         if harness == HarnessId::Opencode && self.opencode_keeps_its_own_store() {
             return Err(EngineError::Other(
                 "This OpenCode keeps its keys in its own database — add it with \

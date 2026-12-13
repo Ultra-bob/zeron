@@ -5,6 +5,7 @@ local route = require("@app/screens/shell/route")
 local fit = require("@app/screens/shell/fit")
 local boundary = require("@app/screens/shell/boundary")
 local locale = require("@ds/locale")
+local PlanMeters = require("@app/screens/shell/plan_meters")
 
 local actions_width = ui.state("shell_titlebar_actions_w", 0)
 
@@ -161,6 +162,18 @@ return function(props: Props): Node
 			actions_island = props.art,
 			caption_over_art = props.caption_over_art,
 			actions_width = actions_width,
+		},
+		ui.row {
+			absolute = true,
+			left = function() return ds.TitleBar.controls_end() + 8 end,
+			right = function() return ds.TitleBar.actions_right() + actions_width:get() + 8 end,
+			top = function() return ds.TitleBar.middle() - 12 end,
+			h = 24,
+			items = "center",
+			justify = "center",
+			overflow = "hidden",
+			pointer_events = "none",
+			PlanMeters(),
 		},
 	}
 end

@@ -1912,6 +1912,17 @@ fn account_value(account: &Json, reset: Option<&Reset>, cloud: bool) -> Value {
             Value::Bool(account["authKind"].as_str() == Some("api-key") && account["displayName"].as_str().is_some()),
         ),
     ];
+    if account["provider"].as_str() == Some(zeron_proto::providers::OPENCODE_GO_USAGE) {
+        if let Some(month) = windows.iter().find(|w| w["label"] == "Month") {
+            fields.push(("month", Value::from(fraction(Some(month)))));
+            if let Some(at) = month["resetsAt"].as_str().and_then(epoch_secs) {
+                fields.push(("month_resets", Value::from(at as f64)));
+            }
+        }
+        if let Some(message) = account["usageError"].as_str() {
+            fields.push(("usage_error", Value::from(message)));
+        }
+    }
     if account["codexResetCredits"].is_object() {
         let (count, list) = banked(&account["codexResetCredits"], spent);
         fields.push(("banked", Value::from(count as f64)));
@@ -2067,6 +2078,7 @@ fn device_accounts_value(accounts: &[Json], cloud: bool) -> Value {
             .map(|w| {
                 Value::record([
                     ("label", Value::from(w["label"].as_str().unwrap_or_default())),
+                    ("resets", w["resetsAt"].as_str().and_then(epoch_secs).map_or(Value::Nil, |at| Value::from(at as f64))),
                     ("used", Value::from(w["usedFraction"].as_f64().unwrap_or(0.).clamp(0., 1.))),
                 ])
             })
@@ -2077,6 +2089,8 @@ fn device_accounts_value(accounts: &[Json], cloud: bool) -> Value {
             ("plan", Value::from(account["planLabel"].as_str().unwrap_or(""))),
             ("active", Value::Bool(account["active"].as_bool().unwrap_or(false))),
             ("can_switch", Value::Bool(can_switch(account, cloud))),
+            ("agent", Value::from(zeron_proto::providers::provider_name(id))),
+            ("mark", mark(harness).map_or(Value::Nil, Value::from)),
             ("windows", Value::List(windows.into())),
         ];
         if let Some(provider) = account["provider"].as_str().filter(|_| zeron_proto::providers::groups_by_provider(id)) {
@@ -2305,6 +2319,30 @@ mod tests {
         assert_eq!(openrouter.field("key").map(text).as_deref(), Some("OpenRouter"));
         assert!(!openrouter.field("login").is_some_and(|v| v.truthy()));
         assert!(logins.field("claude-code").is_none());
+    }
+
+    #[test]
+    fn go_meters_keep_all_three_windows_and_reset_times_without_a_model_login() {
+        let account = json!({
+            "id": "go", "harness": "opencode", "provider": "opencode-go-usage",
+            "authKind": "api-key", "active": false, "switchable": false,
+            "usageWindows": [
+                { "label": "5h", "usedFraction": 0.0, "resetsAt": "2026-11-01T15:45:00.000Z" },
+                { "label": "Week", "usedFraction": 0.25, "resetsAt": "2026-11-02T00:00:00Z" },
+                { "label": "Month", "usedFraction": 0.75, "resetsAt": "2026-11-15T00:00:00Z" }
+            ]
+        });
+        let value = account_value(&account, None, false);
+        assert_eq!(value.field("month").and_then(Value::as_f64), Some(0.75));
+        assert_eq!(value.field("month_resets").and_then(Value::as_f64), Some(1794700800.));
+        assert_eq!(value.field("week").and_then(Value::as_f64), Some(0.25));
+        let by_device = device_accounts_value(&[account], false);
+        let row = &by_device.field("opencode").unwrap().list()[0];
+        assert!(!row.field("can_switch").is_some_and(Value::truthy));
+        let windows = row.field("windows").unwrap().list();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].field("resets").and_then(Value::as_f64), Some(1_793_547_900.));
+        assert_eq!(windows[2].field("used").and_then(Value::as_f64), Some(0.75));
     }
 
     #[test]

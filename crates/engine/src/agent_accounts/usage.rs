@@ -432,6 +432,23 @@ impl AgentAccounts {
         antigravity_usage_snapshot(&quota).ok_or_else(|| schema_error("antigravity", &quota))
     }
 
+    pub(super) async fn opencode_go_usage(&self, key: &str) -> Result<UsageSnapshot, ProbeError> {
+        let base = self.inner.endpoints.api_key_check.as_deref().unwrap_or("https://opencode.ai");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|_| ProbeError::Network { timeout: false })?;
+        let body = probe_json(
+            "opencode-go",
+            "usage",
+            client.get(format!("{base}/inference/go/v1/usage"))
+                .bearer_auth(key)
+                .header("Accept", "application/json"),
+        ).await?;
+        opencode_go_usage_snapshot(&body).ok_or(ProbeError::Schema)
+    }
+
     pub(super) async fn keyed_usage(
         &self,
         harness: HarnessId,
@@ -477,6 +494,10 @@ impl AgentAccounts {
                     why: NoCredentials::Unsupported,
                 }),
             };
+        }
+        if harness == HarnessId::Opencode && key == OPENCODE_GO_USAGE {
+            let token = api_keys::key_entry_secret(harness, creds).ok_or(missing)?;
+            return self.opencode_go_usage(&token).await;
         }
         if api_keys::key_entry_secret(harness, creds).is_some() {
             return Err(ProbeError::NoCredentials {
@@ -567,6 +588,27 @@ impl AgentAccounts {
         .await?;
         nous_usage_snapshot(&body).ok_or_else(|| schema_error("nous", &body))
     }
+}
+
+pub(super) fn opencode_go_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
+    let usage = body.get("usage")?;
+    let windows = [("rolling", "5h"), ("weekly", "Week"), ("monthly", "Month")]
+        .into_iter()
+        .map(|(field, label)| {
+            let meter = usage.get(field)?;
+            let used_fraction = match meter.get("status")?.as_str()? {
+                "rate-limited" => 1.0,
+                "ok" => meter.get("percent")?.as_u64().filter(|p| *p <= 100)? as f32 / 100.0,
+                _ => return None,
+            };
+            Some(AgentUsageWindow {
+                label: label.to_owned(),
+                used_fraction,
+                resets_at: Some(parse_when(meter.get("resetsAt"))?),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(UsageSnapshot { windows, plan_label: Some("Go".into()), codex_reset_credits: None })
 }
 
 pub(super) fn grok_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
