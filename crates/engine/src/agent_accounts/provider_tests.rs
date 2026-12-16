@@ -139,7 +139,6 @@ fn mocked(base: &str) -> ProbeEndpoints {
         nous_portal: base.to_string(),
         google_token: format!("{base}/google/token"),
         google_userinfo: format!("{base}/google/userinfo"),
-        antigravity_api: base.to_string(),
         allow_slot_refresh: true,
         allow_loopback_http: true,
     }
@@ -478,87 +477,69 @@ async fn a_rejected_saved_grok_token_refreshes_once_against_its_issuer() {
     assert_eq!(issuer_hits.load(Ordering::SeqCst), before);
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn antigravity_usage_is_its_projects_limits_and_its_paid_plan() {
-    let server = MockServer::start(|method, path, body| match (method, path) {
-        ("POST", "/google/token") if body.contains("refresh_token=dead") => (400, r#"{"error":"invalid_grant"}"#.into()),
-        ("POST", "/google/token") => {
-            assert!(body.contains("client_secret=sec") || body.contains("refresh_token=grt-b"), "{body}");
-            (200, r#"{"access_token":"at-fresh","expires_in":3599}"#.into())
-        }
-        ("POST", "/v1internal:loadCodeAssist") => (
-            200,
-            serde_json::json!({
-                "cloudaicompanionProject": "proj-from-assist",
-                "currentTier": { "id": "free-tier", "name": "Antigravity" },
-                "paidTier": { "id": "g1-ultra-tier", "name": "Google AI Ultra" }
-            })
-            .to_string(),
-        ),
-        ("POST", "/v1internal:retrieveUserQuotaSummary") => {
-            let project = serde_json::from_str::<serde_json::Value>(body).unwrap()["project"].clone();
-            let left = if project == "proj-file" { 0.6 } else { 0.1 };
-            (
-                200,
-                serde_json::json!({ "groups": [{
-                    "displayName": "Claude and GPT models",
-                    "buckets": [
-                        { "window": "weekly", "remainingFraction": 1, "resetTime": "2026-11-26T21:17:50Z" },
-                        { "window": "5h", "remainingFraction": left, "resetTime": "2026-11-20T02:17:50Z" }
-                    ]
-                }] })
-                .to_string(),
-            )
-        }
-        _ => (404, String::new()),
-    })
-    .await;
+async fn antigravity_usage_uses_only_the_active_cli_and_caches_the_reading() {
     let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _, _| (500, String::new())).await;
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let path = zeron_harness::acp::antigravity_oauth_token_file(config.antigravity_home.as_ref().unwrap());
+    let login = r#"{"token":{"access_token":"expired","refresh_token":"fixture","expiry":"2020-01-01T00:00:00Z"},"unified":true,"id_token_email":"test@example.com"}"#;
+    write(&path, login);
+    // The text summary is rounded. Consume the structured fractions instead.
+    let cli = script(tmp.path(), "agy", r#"#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = usage ] && [ "$2" = --json ] || exit 1
+echo called >> "$0.calls"
+cat <<'JSON'
+{"status":"SUCCESS","response":"91% remaining","usage":{"total_tokens":0},
+ "command":{"name":"usage","data":{"groups":[
+  {"name":"Gemini Models","buckets":[
+   {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9127098917961121,"reset_time":"2026-12-22T22:38:20Z"},
+   {"id":"gemini-5h","window":"5h","remaining_fraction":0.6508393287658691,"reset_time":"2026-12-16T03:38:20Z"}]},
+  {"name":"Claude and GPT models","buckets":[
+   {"id":"3p-weekly","window":"weekly","remaining_fraction":1},
+   {"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}
+ ]}}}
+JSON
+"#);
+    accounts.override_cli(HarnessId::Antigravity, &cli);
+    // The old direct probe may still have an unexpired 401 backoff on upgrade.
+    let key = usage_key(HarnessId::Antigravity, "google:test@example.com");
+    let mut old = UsageEntry::default();
+    old.record(Err(ProbeError::Unauthorized { status: 401 }), "legacy".into(), now_ms());
+    lock(&accounts.inner.usage).insert(key.clone(), old);
+    let results = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
+    assert_eq!(results.len(), 1);
+    let row = &results[0];
+    assert!(row.active && row.usage_error.is_none(), "{row:?}");
+    let w = &row.usage_windows;
+    assert_eq!(w.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+        ["Gemini Session", "Gemini Week", "Claude & GPT Session", "Claude & GPT Week"]);
+    assert!((w[0].used_fraction - 0.34916067).abs() < 1e-6);
+    assert!((w[1].used_fraction - 0.08729011).abs() < 1e-6);
+    assert_eq!(w[0].resets_at.unwrap().to_rfc3339(), "2026-12-16T03:38:20+00:00");
+    assert_eq!(w[1].resets_at.unwrap().to_rfc3339(), "2026-12-22T22:38:20+00:00");
+    assert!(w[2..].iter().all(|w| w.used_fraction == 0. && w.resets_at.is_none()));
+    // Past the global 30s throttle, but still inside the CLI cache interval.
+    lock(&accounts.inner.usage).get_mut(&key).unwrap().checked_at -= 90_000;
+    accounts.list(true).await.unwrap();
+    let mut inactive = accounts.read_slot(HarnessId::Antigravity, &row.id).unwrap();
+    inactive.account_key = "google:other@example.com".into();
+    accounts.refresh_usage(&[(HarnessId::Antigravity, &inactive, false)]).await;
+    assert_eq!(std::fs::read_to_string(cli.with_extension("calls")).unwrap(), "called\n");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), login);
+    assert_eq!(server.hits(""), 0, "usage must not make direct HTTP requests");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_failed_cli_never_falls_back_to_http() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start(|_, _, _| (500, String::new())).await;
     let (accounts, _) = accounts_with(tmp.path(), mocked(&server.base));
-    let slot = |key: &str, credentials: serde_json::Value| Slot {
-        id: slot_id_for(HarnessId::Antigravity, key),
-        harness: HarnessId::Antigravity,
-        account_key: key.into(),
-        profile: SlotProfile {
-            email: "ada@gmail.com".into(),
-            display_name: None,
-            organization: None,
-            plan: None,
-            auth_kind: AgentAuthKind::Oauth,
-        },
-        credentials,
-        claude_config: None,
-        saved_at: 1,
-        created_at: None,
-        store_key: None,
-        credentials_verified: false,
-        source_fingerprint: None,
-    };
-    let filed = slot(
-        "google:a",
-        serde_json::json!({ "refresh_token": "grt-a", "client_id": "cid", "client_secret": "sec", "project_id": "proj-file" }),
-    );
-    let usage = accounts.antigravity_usage(&filed).await.unwrap();
-    let labels: Vec<&str> = usage.windows.iter().map(|w| w.label.as_str()).collect();
-    assert_eq!(labels, ["Claude & GPT Session", "Claude & GPT Week"]);
-    assert!((usage.windows[0].used_fraction - 0.4).abs() < 1e-6, "{usage:?}");
-    assert_eq!(usage.plan_label.as_deref(), Some("Google AI Ultra"));
-    assert_eq!(server.hits("POST /v1internal:retrieveUserQuotaSummary"), 1);
-
-    let unfiled = slot("google:b", serde_json::json!({ "refresh_token": "grt-b", "client_id": "cid" }));
-    let usage = accounts.antigravity_usage(&unfiled).await.unwrap();
-    assert!((usage.windows[0].used_fraction - 0.9).abs() < 1e-6, "loadCodeAssist's project: {usage:?}");
-
-    let dead = slot("google:c", serde_json::json!({ "refresh_token": "dead", "client_id": "cid" }));
-    assert_eq!(accounts.antigravity_usage(&dead).await, Err(ProbeError::Unauthorized { status: 400 }));
-    let keychain = slot("google:d", serde_json::Value::Null);
-    assert!(matches!(accounts.antigravity_usage(&keychain).await, Err(ProbeError::NoCredentials { .. })));
-
-    accounts.write_slot(&filed).unwrap();
-    let listed = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
-    let row = listed.iter().find(|a| a.email.as_deref() == Some("ada@gmail.com")).expect("listed");
-    assert_eq!(row.usage_windows.len(), 2, "{row:?}");
-    assert_eq!(row.plan_label.as_deref(), Some("Google AI Ultra"));
+    accounts.override_cli(HarnessId::Antigravity, script(tmp.path(), "agy", "#!/bin/sh\nexit 2\n"));
+    assert_eq!(accounts.antigravity_usage().await, Err(ProbeError::Network { timeout: false }));
+    assert_eq!(server.hits(""), 0);
 }
 
 #[cfg(unix)]
@@ -1098,6 +1079,10 @@ fn fake_unified_antigravity_cli(
         "antigravity",
         &format!(
             r#"#!/bin/sh
+if [ "$*" = "usage --json" ]; then
+  echo '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{{"name":"Gemini Models","buckets":[{{"window":"5h","remaining_fraction":0.75}}]}}]}}}}}}'
+  exit 0
+fi
 gemini_dir=""
 is_login=0
 prev=""
@@ -1186,38 +1171,6 @@ async fn antigravity_unified_cli_paste_login_switches_accounts_and_refreshes_usa
                         }
                         _ => (401, String::new()),
                     },
-                    "/v1internal:loadCodeAssist" => {
-                        if auth != "Bearer ya29.refreshed-a" {
-                            (401, String::new())
-                        } else {
-                            (
-                                200,
-                                serde_json::json!({
-                                    "cloudaicompanionProject": "proj-uni",
-                                    "paidTier": { "id": "g1-pro-tier", "name": "Google AI Pro" }
-                                })
-                                .to_string(),
-                            )
-                        }
-                    }
-                    "/v1internal:retrieveUserQuotaSummary" => (
-                        200,
-                        serde_json::json!({
-                            "groups": [
-                                {
-                                    "displayName": "Gemini models",
-                                    "buckets": [
-                                        {
-                                            "window": "5h",
-                                            "remainingFraction": 0.75,
-                                            "resetTime": "2026-11-24T00:00:00Z"
-                                        }
-                                    ]
-                                }
-                            ]
-                        })
-                        .to_string(),
-                    ),
                     _ => (404, String::new()),
                 };
                 let response = http_response(
@@ -1270,7 +1223,8 @@ async fn antigravity_unified_cli_paste_login_switches_accounts_and_refreshes_usa
 
     let with_usage = rows(&accounts.list(true).await.unwrap(), HarnessId::Antigravity);
     assert_eq!(with_usage.len(), 1);
-    assert_eq!(with_usage[0].plan_label.as_deref(), Some("Google AI Pro"));
+    assert_eq!(with_usage[0].usage_windows[0].label, "Gemini Session");
+    assert_eq!(with_usage[0].usage_windows[0].used_fraction, 0.25);
     assert!(
         with_usage[0].usage_error.is_none(),
         "unexpected usage error: {:?}",

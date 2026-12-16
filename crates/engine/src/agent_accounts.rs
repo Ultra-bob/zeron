@@ -72,6 +72,8 @@ const CLAUDE_SHARED_CREDENTIAL_KEYS: &[&str] = &[
 ];
 
 const FORCED_MIN_INTERVAL: Duration = Duration::from_secs(30);
+const AGY_USAGE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const AGY_USAGE_SOURCE: &str = "agy-usage-v1";
 const CLAUDE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(45);
 const CLAUDE_CREDENTIALS_TTL: Duration = Duration::from_secs(10);
 const FLOW_TTL: Duration = Duration::from_secs(15 * 60);
@@ -580,7 +582,6 @@ struct ProbeEndpoints {
     nous_portal: String,
     google_token: String,
     google_userinfo: String,
-    antigravity_api: String,
     allow_slot_refresh: bool,
     allow_loopback_http: bool,
 }
@@ -605,7 +606,6 @@ impl Default for ProbeEndpoints {
             nous_portal: usage::NOUS_PORTAL.into(),
             google_token: "https://oauth2.googleapis.com/token".into(),
             google_userinfo: "https://openidconnect.googleapis.com/v1/userinfo".into(),
-            antigravity_api: usage::ANTIGRAVITY_API.into(),
             allow_slot_refresh: true,
             allow_loopback_http: false,
         }
@@ -3807,6 +3807,13 @@ impl AgentAccounts {
             }
             None => return None,
         };
+        // A unified CLI login already carries its account label. Listing
+        // providers should not need an extra OAuth refresh to rediscover it.
+        if is_unified_antigravity_token(&token)
+            && let Some(email) = str_field(&token, "id_token_email").filter(|s| s.contains('@'))
+        {
+            return antigravity_file_login(&token, Some(email));
+        }
         self.antigravity_login_for(&token).await
     }
 
@@ -4769,13 +4776,22 @@ impl AgentAccounts {
             let usage = lock(&self.inner.usage);
             let mut inflight = lock(&self.inner.inflight_probes);
             for &(harness, slot, active) in targets {
-                if harness == HarnessId::Muse {
+                // agy usage reports only the current CLI login. Never attach
+                // its readings to inactive saved accounts.
+                let agy = harness == HarnessId::Antigravity;
+                if harness == HarnessId::Muse || (agy && !active) {
                     continue;
                 }
                 let key = usage_key(harness, &slot.account_key);
-                let credentials = credentials_fingerprint(&slot.credentials);
+                let credentials = if agy {
+                    AGY_USAGE_SOURCE.to_owned()
+                } else {
+                    credentials_fingerprint(&slot.credentials)
+                };
                 if let Some(entry) = usage.get(&key)
-                    && !entry.probe_due(&credentials, now)
+                    && !(agy && entry.error.is_some() && entry.credentials.as_deref() != Some(AGY_USAGE_SOURCE))
+                    && (!entry.probe_due(&credentials, now)
+                        || (agy && now - entry.checked_at < AGY_USAGE_INTERVAL.as_millis() as i64))
                 {
                     tracing::debug!(
                         provider = harness_slug(harness),
@@ -4847,7 +4863,7 @@ impl AgentAccounts {
             HarnessId::Cursor => self.cursor_usage(slot).await,
             HarnessId::Grok => self.grok_usage(slot, is_active).await,
             HarnessId::Devin => self.devin_usage(slot).await,
-            HarnessId::Antigravity => self.antigravity_usage(slot).await,
+            HarnessId::Antigravity if is_active => self.antigravity_usage().await,
             HarnessId::Opencode | HarnessId::Pi | HarnessId::Hermes => {
                 self.keyed_usage(harness, slot).await
             }
@@ -6990,6 +7006,7 @@ fn usage_error_message(
         (HarnessId::Cursor, _) => "Cursor",
         (HarnessId::Grok, _) => "xAI",
         (HarnessId::Devin, _) => "Devin",
+        (HarnessId::Antigravity, _) => "Antigravity CLI",
         (HarnessId::Opencode, Some(OPENCODE_GO_USAGE)) => "OpenCode Go",
         (_, Some(key)) => stores::upstream_vendor(key),
         _ => "the provider",
@@ -7000,6 +7017,12 @@ fn usage_error_message(
         .map(|at| format!(" — retrying in {}", short_duration(at - now)))
         .unwrap_or_default();
     Some(match error {
+        ProbeError::NoCredentials { why: NoCredentials::Unsupported } if harness == HarnessId::Antigravity => {
+            "Usage requires Antigravity CLI 1.5.22 or later".into()
+        }
+        ProbeError::Network { timeout: false } if harness == HarnessId::Antigravity => {
+            "Antigravity CLI usage unavailable. Check agy usage --json in a terminal.".into()
+        }
         ProbeError::RateLimited { .. } => format!("Rate limited by {provider}{retry}"),
         ProbeError::Unauthorized { status: 403 } if store_key == Some(OPENCODE_GO_USAGE) => {
             "This key has no OpenCode Go subscription.".into()
@@ -10200,81 +10223,6 @@ sys.exit(0)
         assert!(
             !slot_file.exists(),
             "supervised commit must finish removing saved slot even when caller dropped forget"
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn antigravity_usage_skips_keychain_when_slot_token_is_fresh() {
-        let _lock = SECURITY_TEST_LOCK.lock().await;
-        use std::os::unix::fs::PermissionsExt;
-
-        struct SecurityOverrideGuard;
-        impl Drop for SecurityOverrideGuard {
-            fn drop(&mut self) {
-                *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("security-called");
-        let security = dir.path().join("security");
-        std::fs::write(
-            &security,
-            format!("#!/bin/sh\ntouch '{}'\nexit 44\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
-        *keychain::SECURITY_OVERRIDE.lock().unwrap() = Some(security);
-        let _override_guard = SecurityOverrideGuard;
-
-        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
-        config.antigravity_home = Some(dir.path().join("gemini"));
-        config.antigravity_keychain = true;
-        let endpoints = ProbeEndpoints {
-            antigravity_api: "http://127.0.0.1:1".into(),
-            google_userinfo: "http://127.0.0.1:1/userinfo".into(),
-            google_token: "http://127.0.0.1:1/token".into(),
-            allow_slot_refresh: false,
-            ..ProbeEndpoints::default()
-        };
-        let accounts = AgentAccounts::with_endpoints(config, endpoints, Default::default());
-        let fresh = serde_json::json!({
-            "token": {
-                "access_token": "ya29.fresh",
-                "token_type": "Bearer",
-                "refresh_token": "1//fresh",
-                "expiry": "2099-01-01T00:00:00Z"
-            },
-            "auth_method": "consumer"
-        });
-        let key = antigravity_account_key(&fresh).unwrap();
-        let slot = Slot {
-            id: slot_id_for(HarnessId::Antigravity, &key),
-            harness: HarnessId::Antigravity,
-            account_key: key,
-            profile: SlotProfile {
-                email: "ada@gmail.com".into(),
-                display_name: None,
-                organization: None,
-                plan: None,
-                auth_kind: AgentAuthKind::Oauth,
-            },
-            credentials: fresh,
-            claude_config: None,
-            saved_at: 1,
-            created_at: None,
-            store_key: None,
-            source_fingerprint: None,
-        };
-        let outcome = accounts.antigravity_usage(&slot).await;
-        assert!(
-            !matches!(outcome, Err(ProbeError::Unauthorized { .. })),
-            "{outcome:?}"
-        );
-        assert!(
-            !marker.exists(),
-            "a fresh slot token must not read the macOS Keychain"
         );
     }
 

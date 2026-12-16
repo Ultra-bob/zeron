@@ -21,6 +21,7 @@ pub fn antigravity(body: &serde_json::Value) -> Option<(Vec<AgentUsageWindow>, O
         let name = group
             .get("displayName")
             .or_else(|| group.get("display_name"))
+            .or_else(|| group.get("name"))
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         let (group_rank, group_label) = antigravity_group(name);
@@ -41,7 +42,8 @@ pub fn antigravity(body: &serde_json::Value) -> Option<(Vec<AgentUsageWindow>, O
                 AgentUsageWindow {
                     label: format!("{group_label} {span}"),
                     used_fraction: (1.0 - remaining).clamp(0.0, 1.0) as f32,
-                    resets_at: parse_when(bucket.get("resetTime").or_else(|| bucket.get("reset_time"))),
+                    resets_at: parse_when(bucket.get("resetTime").or_else(|| bucket.get("reset_time")))
+                        .filter(|when| when.timestamp() > 0),
                 },
             ));
         }
