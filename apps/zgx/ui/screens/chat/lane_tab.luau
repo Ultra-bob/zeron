@@ -204,49 +204,69 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		end
 	end
 	local chosen = if split then ui.use_state({} :: { [string]: boolean }) else ui.state(`chat_lane_chosen_{chat}`, {} :: { [string]: boolean })
-	if split then
-		local pulled, pushed, known = nil :: number?, nil :: number?, -1
-		ui.effect(function()
-			Shared.track_draft_of(chat)
-			local echo = pushed
-			pushed = nil
-			local size = Shared.draft_size_of(chat)
-			if echo ~= nil and size == echo then
+	-- Before draft sharing, unsent side-chat text lived only in this lane.
+	-- Import it once on upgrade. On remount the shared draft wins, even if
+	-- a plugin cleared it while the lane was closed.
+	local migrated = if split then nil else ui.state(`chat_lane_draft_migrated_{chat}`, false)
+	-- On later batches, publish local edits before reading shared state so a
+	-- send or queue edit that also changes attachments cannot undo the edit.
+	local first_push = true
+	ui.effect(function()
+		Draft.size(draft)
+		atoms:len()
+		quotes:len()
+		local picked = chosen:get()
+		if first_push then
+			first_push = false
+			if not migrated or migrated:peek() then
 				return
 			end
-			local d = Shared.draft_of(chat)
-			if size ~= known or draft:peek() ~= d.text or #ComposerAtoms.live(atoms) ~= #d.atoms then
-				pulled, known = size, size
-				ComposerAtoms.apply(draft, atoms, d.text, d.atoms)
-			end
-			chosen:set(d.chosen)
-		end)
-		local first = true
-		ui.effect(function()
-			local size = Draft.size(draft)
-			known = size
-			local echo = pulled
-			pulled = nil
-			if echo ~= nil and size == echo then
+			migrated:set(true)
+			if draft:peek() == "" then
 				return
 			end
-			local text = draft:peek()
-			if first then
-				first = false
-				if Shared.draft_of(chat).text == text then
-					return
+		end
+		local text = draft:peek()
+		local live_atoms = ComposerAtoms.live(atoms)
+		local live_quotes = quotes:peek()
+		local current = Shared.peek_draft_of(chat)
+		local push_text = current.text ~= text
+		local push_atoms = not same(current.atoms, live_atoms)
+		local push_quotes = not same(current.quotes, live_quotes)
+		local push_chosen = not same(current.chosen, picked)
+		if push_text or push_atoms or push_quotes or push_chosen then
+			ui.batch(function()
+				if push_text then
+					Shared.set_draft_of(chat, "text", text)
 				end
-			end
-			pushed = size
-			Shared.set_draft_of(chat, "text", text)
-		end)
-		ui.effect(function()
-			local picked = chosen:get()
-			if Shared.chosen_of(chat) ~= picked then
-				Shared.set_draft_of(chat, "chosen", picked)
-			end
-		end)
-	end
+				if push_atoms then
+					Shared.set_draft_of(chat, "atoms", live_atoms)
+				end
+				if push_quotes then
+					Shared.set_draft_of(chat, "quotes", live_quotes)
+				end
+				if push_chosen then
+					Shared.set_draft_of(chat, "chosen", picked)
+				end
+			end)
+		end
+	end)
+	ui.effect(function()
+		local d = Shared.draft_of(chat)
+		local text = draft:peek()
+		local live_atoms = ComposerAtoms.live(atoms)
+		if text ~= d.text or not same(live_atoms, d.atoms) then
+			ComposerAtoms.apply(draft, atoms, d.text, d.atoms)
+		end
+		local live_quotes = quotes:peek()
+		if not same(live_quotes, d.quotes) then
+			quotes:set(d.quotes)
+		end
+		local live_chosen = chosen:peek()
+		if not same(live_chosen, d.chosen) then
+			chosen:set(d.chosen)
+		end
+	end)
 	local notice = ui.use_state(nil :: any)
 	local asks = Asks.bind {
 		id = function(): string?

@@ -952,15 +952,22 @@ function M.remove_cargo(id: string)
 	end)
 end
 
-function M.draft_of(key: string): { text: string, atoms: { ComposerAtoms.AtomEntry }, cargo: { any }, chosen: { [string]: boolean } }
-	if here:get() == key then
-		return { text = M.text:get(), atoms = ComposerAtoms.live(M.atoms), cargo = M.cargo:get(), chosen = M.chosen:get() }
+function M.peek_draft_of(key: string): { text: string, atoms: { ComposerAtoms.AtomEntry }, cargo: { any }, quotes: { [string]: string }, chosen: { [string]: boolean } }
+	if here:peek() == key then
+		return {
+			text = M.text:peek(),
+			atoms = ComposerAtoms.live(M.atoms),
+			cargo = M.cargo:peek(),
+			quotes = M.quotes:peek(),
+			chosen = M.chosen:peek(),
+		}
 	end
-	local d = kept:get()[key]
+	local d = kept:peek()[key]
 	return {
 		text = if d and type(d.text) == "string" then d.text else "",
 		atoms = if d and type(d.atoms) == "table" then d.atoms else {},
 		cargo = if d and type(d.cargo) == "table" then d.cargo else {},
+		quotes = if d and type(d.quotes) == "table" then d.quotes else {},
 		chosen = if d and type(d.chosen) == "table" then d.chosen else {},
 	}
 end
@@ -970,10 +977,16 @@ function M.track_draft_of(key: string)
 		M.text:len()
 		M.atoms:len()
 		M.cargo:get()
+		M.quotes:get()
 		M.chosen:get()
 	else
 		kept:len()
 	end
+end
+
+function M.draft_of(key: string)
+	M.track_draft_of(key)
+	return M.peek_draft_of(key)
 end
 
 function M.chosen_of(key: string): { [string]: boolean }
@@ -1006,7 +1019,9 @@ function M.set_draft_of(key: string, field: string, value: any)
 			M.text:set(value)
 		elseif field == "atoms" then
 			M.atoms:set(value)
-		else
+		elseif field == "quotes" then
+			M.quotes:set(value)
+		elseif field == "chosen" then
 			M.chosen:set(value)
 		end
 		return
