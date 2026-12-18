@@ -6,6 +6,7 @@ version = "0.0.0"
 edition = "2024"
 license = "MIT"
 publish = false
+autotests = false
 
 [[bin]]
 name = "zeron-zgx"
@@ -107,3 +108,11 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]]
+name = "reload"
+path = "tests/reload.rs"
